@@ -1,0 +1,1 @@
+export const config={"apiKey": "AIzaSyD4dj7JyaDVRPdY04CaR7ohLbWK8Ejsv9A", "authDomain": "fresh-daily-d07df.firebaseapp.com", "projectId": "fresh-daily-d07df", "appId": "1:697218470697:web:470d022f64bf5693c59d38", "messagingSenderId": "697218470697", "storageBucket": "fresh-daily-d07df.firebasestorage.app", "measurementId": "G-N9NKJJM58K"};
