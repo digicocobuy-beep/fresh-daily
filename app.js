@@ -1,7 +1,7 @@
 import {config} from './config.js';
 import {initializeApp} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js';
 import {getAuth,signInWithEmailAndPassword,onAuthStateChanged,signOut} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js';
-import {getFirestore,doc,collection,getDocsFromServer,runTransaction} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js';
+import {getFirestore,doc,collection,getDocsFromServer,getCountFromServer,runTransaction} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js';
 const $=id=>document.getElementById(id), uuid=()=>crypto.randomUUID().replaceAll('-',''), cats='雞肉 豬肉 魚類 牛肉 蝦類 蟹類 其他海鮮 其他肉類 蔬菜 水果 蛋類 乳製品 冷凍調理食品 米麵雜糧 調味料 飲料零食 家庭日用品 個人護理 寵物用品 中藥材與養生食材 其他'.split(' ');
 let auth,db,user,items={},queue=[],history=[],mode=1,camera,last='',busy=false,scanning=false;
 const defaultLoc=['冰淇淋區','中藥材區','海鮮區','預製菜區','待設定','待設定'].map((n,i)=>`冷凍櫃01－第${i+1}層（${n}）`);
@@ -14,6 +14,8 @@ cats.push(...Object.keys(extraCatalog));
 aliases.unshift(["罐頭食品","魚罐頭","罐",["海底雞","紅鷹牌海底雞"]],["抹醬與果醬","水果果醬","罐",["fruit spread","blueberry fruit spread"]]);
 function classSuggestions(name,tags=[],source=''){
  const key=name.trim().toLowerCase();if(!key)return [];
+ if(/fruit spread|marmelade|marmalade|konfitüre|四果果醬/i.test(key))return [['抹醬與果醬','水果果醬','罐']];
+ if(/水煮鮪魚|水煮鯖魚|[蕃番]茄汁[鯖鮪]魚|canned tuna|canned mackerel|tuna in water/i.test(key))return [['罐頭食品','魚罐頭','罐']];
  const unique=[...new Set(Object.values(items).filter(p=>p.name.trim().toLowerCase()===key&&!['其他','待分類'].includes(p.cat)).map(p=>JSON.stringify([p.cat,p.sub,p.unit])))];
  if(unique.length)return unique.slice(0,5).map(JSON.parse);
  function rank(text,partial=false){text=text.toLowerCase();let hits=[];aliases.forEach(([c,s,u,words],i)=>{let scores=words.filter(w=>w.length>1&&text.includes(w.toLowerCase())).map(w=>w.length);if(!scores.length&&partial&&text.length>=2&&words.some(w=>w.toLowerCase().includes(text)))scores=[0];if(scores.length)hits.push([Math.max(...scores),i,[c,s,u]])});hits.sort((a,b)=>b[0]-a[0]||a[1]-b[1]);return [...new Set(hits.map(x=>JSON.stringify(x[2])))].slice(0,5).map(JSON.parse)}
@@ -53,8 +55,61 @@ function record(id,delta){sessionOps.push({id,delta});$('recent').textContent=it
 function amount(){let n=Number($('step').value);return Number.isFinite(n)&&n>0&&n<=9999&&Math.abs(n*1e6-Math.round(n*1e6))<1e-5?n:null}
 function perform(id){let n=amount();if(n===null){say('請輸入有效數量（最多六位小數）');return false}let delta=mode*n;if(adjust(id,delta)){record(id,delta);navigator.vibrate?.(80);return true}return false}
 function render(){let target=$('items');target.replaceChildren();let q=$('search').value.trim().toLowerCase();if(!q)return;for(let p of Object.values(items).filter(p=>[p.name,p.cat,p.sub,p.barcode,p.original,p.brand,p.spec].join(' ').toLowerCase().includes(q)).slice(0,30)){let row=document.createElement('div');row.className='item';let info=document.createElement('div');let b=document.createElement('b');b.textContent=p.name;let sm=document.createElement('small');sm.textContent=p.unit+'｜剩餘 '+p.qty;info.append(b,document.createElement('br'),sm);let action=document.createElement('button');action.textContent=mode===1?'增加':'減少';action.onclick=()=>perform(p.id);row.append(info,action);target.append(row)}if(!target.children.length)target.textContent='找不到商品，可新增或換關鍵字。'}
-async function sync(){if(!user||busy||!navigator.onLine)return;busy=true;let active=user.uid;try{while(queue.length){let e=queue[0],ir=doc(db,'users',active,'items',e.item),er=doc(db,'users',active,'events',e.id);await runTransaction(db,async tx=>{let done=await tx.get(er);if(done.exists())return;let old=await tx.get(ir),p=old.exists()?old.data():null;if(e.kind==='meta')p={...p,...JSON.parse(e.payload),qty:p?.qty||0};else{if(!p||Math.round((p.qty+e.delta)*1e6)/1e6<0)throw Error('雲端庫存不足，待同步事件保留：'+e.id);p={...p,qty:Math.round((p.qty+e.delta)*1e6)/1e6}}tx.set(ir,p);tx.set(er,e)});queue.shift();persist()}
-let snap=await getDocsFromServer(collection(db,'users',active,'items'));let hs=await getDocsFromServer(collection(db,'users',active,'events'));if(queue.length===0){items=Object.fromEntries(snap.docs.map(d=>[d.id,d.data()]));history=hs.docs.map(d=>d.data()).sort((a,b)=>b.stamp.localeCompare(a.stamp));persist();render()}say('同步完成')}catch(e){say('同步未完成：'+e.message)}finally{busy=false}}
+// The event ledger is append-only. Poll its count before a full download to
+// avoid spending the free Firestore read quota when the inventory is unchanged.
+let syncedEventCount=null,lastFullSync=0;
+const fullSyncInterval=30*60*1000, fallbackSyncInterval=5*60*1000;
+async function sync(force=false){
+ if(!user||busy||!navigator.onLine)return;
+ busy=true;const active=user.uid;let followup=false;
+ const sameAccount=()=>user?.uid===active;
+ try{
+  let uploaded=false;
+  while(queue.length&&sameAccount()){
+   const e=queue[0],ir=doc(db,'users',active,'items',e.item),er=doc(db,'users',active,'events',e.id);
+   await runTransaction(db,async tx=>{
+    const done=await tx.get(er);if(done.exists())return;
+    const old=await tx.get(ir);let p=old.exists()?old.data():null;
+    if(e.kind==='meta')p={...p,...JSON.parse(e.payload),qty:p?.qty||0};
+    else{const qty=Math.round(((p?.qty??0)+e.delta)*1e6)/1e6;if(!p||qty<0)throw Error('雲端庫存不足，待同步事件保留：'+e.id);p={...p,qty};}
+    tx.set(ir,p);tx.set(er,e);
+   });
+   if(!sameAccount())return;
+   // A network retry can replay an event safely; its ID is immutable.
+   if(queue[0]?.id!==e.id)throw Error('待同步順序變更，請重新同步');
+   queue.shift();persist();uploaded=true;
+  }
+  if(!sameAccount())return;
+  const eventRef=collection(db,'users',active,'events');
+  let needFull=force===true||uploaded||syncedEventCount===null||Date.now()-lastFullSync>=fullSyncInterval;
+  if(!needFull){
+   try{const count=await getCountFromServer(eventRef);needFull=count.data().count!==syncedEventCount;}
+   catch(e){
+    // Unsupported aggregate query: fall back to a periodic full read, not every poll.
+    if(!['permission-denied','invalid-argument','unimplemented','not-found','failed-precondition'].includes(e.code))throw e;
+    needFull=Date.now()-lastFullSync>=fallbackSyncInterval;
+   }
+  }
+  if(!sameAccount())return;
+  if(queue.length){followup=true;say('本機新異動待補同步');return;}
+  if(needFull){
+   // Read the event ledger first. If an event arrives before the item read,
+   // the next count check sees the newer event and triggers a fresh download.
+   const hs=await getDocsFromServer(eventRef);
+   const snap=await getDocsFromServer(collection(db,'users',active,'items'));
+   if(!sameAccount())return;
+   if(queue.length){followup=true;say('本機新異動待補同步');return;}
+   items=Object.fromEntries(snap.docs.map(d=>[d.id,d.data()]));
+   history=hs.docs.map(d=>d.data()).sort((a,b)=>b.stamp.localeCompare(a.stamp));
+   persist();render();syncedEventCount=hs.size;lastFullSync=Date.now();
+  }
+  say('同步完成');
+ }catch(e){if(sameAccount()){syncedEventCount=null;say('同步未完成：'+e.message)}}
+ finally{
+  busy=false;
+  if((followup||!sameAccount())&&user&&navigator.onLine)setTimeout(()=>{void sync()},0);
+ }
+}
 function equivalent(a,b){a=String(a||'').trim();b=String(b||'').trim();return !!a&&!!b&&(a===b||(/^\d{12,13}$/.test(a)&&/^\d{12,13}$/.test(b)&&a.padStart(13,'0')===b.padStart(13,'0')))}
 function findCode(code){return Object.values(items).find(x=>equivalent(x.barcode,code)||equivalent(x.original,code))}
 function applyLookupFields(found,edited){
@@ -98,6 +153,6 @@ $('stop').onclick=stop;$('pause').onclick=()=>{paused=!paused;cameraUI()};$('aga
 $('submitcode').onclick=()=>handle($('code').value);$('code').onkeydown=e=>{if(e.key==='Enter')handle(e.target.value)};
 for(let b of document.querySelectorAll('[data-mode]'))b.onclick=()=>{if(handling)return;mode=Number(b.dataset.mode);document.querySelectorAll('[data-mode]').forEach(x=>x.classList.toggle('active',x===b));$('add').hidden=mode!==1;render()};
 $('manual').onclick=()=>{if(handling)return;method='manual';void stop();showMethod()};$('scan').onclick=()=>{if(handling)return;method='scan';showMethod()};$('search').oninput=render;async function startNew(){if(handling)return;handling=true;try{mode=1;document.querySelectorAll('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode==='1'));$('add').hidden=false;while(true){let result=await unknownForm('',true);if(!result)break;if(result.scan){method='scan';showMethod();handling=false;await $('start').onclick();return;}if(!result.created)break;if(scanning)break;}}catch(e){say('新增失敗：'+e.message)}finally{handling=false}}
-$('newhome').onclick=startNew;$('add').onclick=startNew;$('sync').onclick=sync;$('undo').onclick=()=>{let e=sessionOps.at(-1);if(e&&confirm('撤銷上一筆庫存增減？')&&adjust(e.id,-e.delta)){sessionOps.pop();$('count').textContent=sessionOps.length;$('recent').textContent='已撤銷 '+items[e.id].name;$('undo').disabled=!sessionOps.length}};
-if(!config.apiKey||!config.projectId){$('configmsg').textContent='請先於 config.js 填入 Firebase 網頁設定。'}else{const app=initializeApp(config);auth=getAuth(app);db=getFirestore(app);$('signin').onclick=async()=>{try{await signInWithEmailAndPassword(auth,$('email').value,$('password').value);$('password').value=''}catch(e){$('configmsg').textContent=e.message}};$('logout').onclick=async()=>{if(busy||queue.length){say('請先完成同步再登出');return}await stop();await signOut(auth)};onAuthStateChanged(auth,u=>{user=u;$('login').hidden=!!u;$('app').hidden=!u;if(u){sessionOps=[];$('count').textContent=0;$('recent').textContent='尚未操作';$('undo').disabled=true;load();void sync()}});window.addEventListener('online',sync);setInterval(()=>{if(user&&!document.hidden)void sync()},90000)}
+$('newhome').onclick=startNew;$('add').onclick=startNew;$('sync').onclick=()=>{void sync(true)};$('undo').onclick=()=>{let e=sessionOps.at(-1);if(e&&confirm('撤銷上一筆庫存增減？')&&adjust(e.id,-e.delta)){sessionOps.pop();$('count').textContent=sessionOps.length;$('recent').textContent='已撤銷 '+items[e.id].name;$('undo').disabled=!sessionOps.length}};
+if(!config.apiKey||!config.projectId){$('configmsg').textContent='請先於 config.js 填入 Firebase 網頁設定。'}else{const app=initializeApp(config);auth=getAuth(app);db=getFirestore(app);$('signin').onclick=async()=>{try{await signInWithEmailAndPassword(auth,$('email').value,$('password').value);$('password').value=''}catch(e){$('configmsg').textContent=e.message}};$('logout').onclick=async()=>{if(busy||queue.length){say('請先完成同步再登出');return}await stop();await signOut(auth)};onAuthStateChanged(auth,u=>{user=u;$('login').hidden=!!u;$('app').hidden=!u;if(u){syncedEventCount=null;lastFullSync=0;sessionOps=[];$('count').textContent=0;$('recent').textContent='尚未操作';$('undo').disabled=true;load();void sync()}});window.addEventListener('online',()=>{void sync(true)});document.addEventListener('visibilitychange',()=>{if(user&&!document.hidden)void sync()});setInterval(()=>{if(user&&!document.hidden)void sync()},90000)}
 if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
